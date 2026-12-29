@@ -101,8 +101,8 @@ _version: 2
   zh: "绑定 socket 失败: %{e}"
 
 "err.cannot_connect_session":
-  en: "cannot connect to session (holder not running?)"
-  zh: "无法连接会话（holder 未运行？）"
+  en: "cannot connect to session socket %{sock} (holder not running? run kpm doctor)"
+  zh: "无法连接会话 socket %{sock}（holder 未在运行？排查: kpm doctor）"
 
 "err.cfg_engine":
   en: "invalid run.engine: %{e} (native | tmux)"
@@ -363,6 +363,10 @@ _version: 2
 "msg.detached":
   en: "\nkp: detached from %{name} (session keeps running; re-attach with kpm attach %{name})"
   zh: "\nkp: 已脱离会话 %{name}（会话继续运行；恢复: kpm attach %{name}）"
+
+"msg.attach_failed":
+  en: "attach failed (exit %{code}); session %{name} keeps running — run kpm doctor if this repeats"
+  zh: "接入失败（退出码 %{code}）；会话 %{name} 继续运行——反复失败请 kpm doctor 排查"
 
 "msg.exit_summary":
   en: "\nkp: session exited · code %{code} · took %{dur}"

@@ -342,6 +342,105 @@ policy = "reject"
 }
 
 #[test]
+fn e2e_stale_daemon_restarts_on_mismatch() {
+    // 回归（v0.3.2 失联事故）：daemon 是孵化后常驻的旧进程，二进制升级后其内存代码
+    // 与磁盘不一致——客户端首条命令必须检测并自动重启 daemon（reconcile 接管会话）
+    let _serial = lock();
+    let env = Env::new("stale");
+    let _g = Guard::new(&env.root);
+
+    // 从复制出的二进制启动"旧 daemon"（exe 路径与客户端不同 → 陈旧信号 1）
+    let old = env.root.join("oldkp");
+    std::fs::copy(kp(), &old).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755));
+    }
+    let mut d = Command::new(&old);
+    d.arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    env.apply(&mut d);
+    let mut old_daemon_child = d.spawn().expect("旧 daemon 启动失败");
+    assert!(wait_until(|| env.sock().exists(), 8), "旧 daemon 未就绪");
+
+    // 客户端首条命令：陈旧检测发现 daemon exe ≠ 当前二进制 → 自动重启 daemon
+    //（从客户端二进制孵化）→ 新 daemon reconcile 后正常 spawn
+    let mut c1 = spawn_kp(&env, &env.work, &["sleep", "60"], &env.root.join("s1.log"));
+    let name = wait_running(&env, 15).expect("陈旧 daemon 未被自动重启（会话未 running）");
+
+    // 新 daemon 自述 exe = 客户端二进制（doctor 的 daemon exe 行）
+    let o = run(&kpm(), &env, None, &["doctor"]).1;
+    assert!(
+        o.contains(&kp().to_string_lossy().to_string()),
+        "新 daemon 应从客户端二进制孵化: {o}"
+    );
+
+    let _ = c1.kill();
+    let _ = c1.wait().unwrap();
+    let (code, o) = run(&kpm(), &env, None, &["stop", &name]);
+    assert_eq!(code, 0, "stop 失败: {o}");
+    let _ = old_daemon_child.kill();
+    let _ = old_daemon_child.wait().unwrap();
+}
+
+#[test]
+fn e2e_attach_failure_reports_error() {
+    // 回归（v0.3.2 失联事故）：_attach 连不上 holder 时，client 曾把失败伪装成
+    // "detached" 并以 0 退出——用户以为已脱离，实际从未接入
+    let _serial = lock();
+    let env = Env::new("attachfail");
+    let _g = Guard::new(&env.root);
+
+    let mut d = Command::new(kp());
+    d.arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    env.apply(&mut d);
+    let mut daemon_child = d.spawn().unwrap();
+    assert!(wait_until(|| env.sock().exists(), 8));
+
+    let mut c1 = spawn_kp(&env, &env.work, &["sleep", "60"], &env.root.join("a1.log"));
+    let name = wait_running(&env, 10).expect("会话未 running");
+
+    // A12：holder 状态文件记录实际 bind 的 socket 路径（权威在 holder）
+    let sess_dir = env.root.join("runtime/kp/sessions");
+    let status_json = std::fs::read_to_string(sess_dir.join(format!("{name}.json"))).unwrap();
+    assert!(
+        status_json.contains("\"sock\""),
+        "状态文件应记录 sock 权威路径: {status_json}"
+    );
+
+    // 删除会话 socket → _attach 连不上（模拟路径错位/holder 失联）
+    let sock_file = std::fs::read_dir(&sess_dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().map(|x| x == "sock").unwrap_or(false))
+        .expect("找不到会话 socket");
+    std::fs::remove_file(sock_file.path()).unwrap();
+
+    // kpm attach：应如实报"接入失败"并以非 0 退出；不得出现"已脱离"
+    let (code, out) = run(&kpm(), &env, None, &["attach", &name]);
+    assert_eq!(code, 1, "attach 失败应退出 1: {out}");
+    assert!(out.contains("接入失败"), "应报接入失败: {out}");
+    assert!(!out.contains("已脱离"), "不得误报脱离: {out}");
+    // 会话不受影响，仍 running
+    assert!(
+        wait_until(|| first_running(&env).is_some(), 5),
+        "会话应仍 running: {}",
+        ls(&env)
+    );
+
+    let _ = c1.kill();
+    let _ = c1.wait().unwrap();
+    let _ = daemon_child.kill();
+    let _ = daemon_child.wait().unwrap();
+}
+
+#[test]
 fn e2e_tmux_engine_still_works() {
     let _serial = lock();
     if !tmux_available() {

@@ -11,6 +11,9 @@ export KP_LANG=zh   # 断言依赖中文 UI 文案（如"会话退出"摘要）�
 
 fail() { echo "✗ $*"; cleanup; exit 1; }
 ok() { echo "✓ $*"; }
+# 会话 socket 文件名 = 会话名的 sha256 前 12 hex（s-<hash>.sock，与状态文件名解耦；
+# c53d387 起 socket 与状态文件名不同，不能再拼 <name>.sock）
+sock_of() { python3 -c "import hashlib,sys; print('s-'+hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12]+'.sock')" "$1"; }
 cleanup() {
   pkill -9 -f "kp --daemon" 2>/dev/null
   pkill -9 -f "kp _holder" 2>/dev/null
@@ -38,9 +41,10 @@ NAME="$($KPM ls | awk '$2=="running" && /smoke-sleep/{print $1; exit}')"
 ok "会话 $NAME"
 
 echo "── 2. attach A/B（可写/只读降级）"
-"$KP" _attach --socket "$D/runtime/kp/sessions/$NAME.sock" </dev/null >/tmp/kp-smoke-a.log 2>&1 & A=$!
+SMOKE_SOCK="$(sock_of "$NAME")"
+"$KP" _attach --socket "$D/runtime/kp/sessions/$SMOKE_SOCK" </dev/null >/tmp/kp-smoke-a.log 2>&1 & A=$!
 sleep 1
-"$KP" _attach --socket "$D/runtime/kp/sessions/$NAME.sock" </dev/null >/tmp/kp-smoke-b.log 2>&1 & B=$!
+"$KP" _attach --socket "$D/runtime/kp/sessions/$SMOKE_SOCK" </dev/null >/tmp/kp-smoke-b.log 2>&1 & B=$!
 sleep 1.5
 # kp 前台 client 自带 1 个 attach（write）+ 脚本 A（read）+ B（read）= 3
 CLIENTS=$(python3 -c "import json; print(json.load(open('$D/runtime/kp/sessions/$NAME.json'))['clients'])")
@@ -161,7 +165,8 @@ python3 - "$KP" "$D" "$NAME4" <<'PYEOF3' || fail "前缀键测试失败"
 import pty, os, subprocess, time, select, socket, json, sys
 kp, d, name = sys.argv[1], sys.argv[2], sys.argv[3]
 master, slave = pty.openpty()
-p = subprocess.Popen([kp, "_attach", "--socket", f"{d}/runtime/kp/sessions/{name}.sock"],
+sockname = "s-" + __import__("hashlib").sha256(name.encode()).hexdigest()[:12] + ".sock"
+p = subprocess.Popen([kp, "_attach", "--socket", f"{d}/runtime/kp/sessions/{sockname}"],
                      stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 time.sleep(1)

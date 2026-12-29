@@ -23,6 +23,11 @@ pub struct HolderStatus {
     pub status: String,
     pub clients: u32,
     pub exit_code: Option<i32>,
+    /// holder 实际 bind 的会话 socket 全路径（A12：socket 路径的唯一权威）。
+    /// daemon 的 attach_args/kill_session 从这里读，不自行推导——daemon 与 holder
+    /// 版本错位时路径算法可能不同（v0.3.2 的失联事故）。旧文件缺此字段 → 计算式回退。
+    #[serde(default)]
+    pub sock: String,
 }
 
 pub fn sessions_runtime_dir() -> Result<PathBuf, String> {
@@ -49,37 +54,28 @@ pub fn session_status_path(name: &str) -> Result<PathBuf, String> {
     Ok(sessions_runtime_dir()?.join(format!("{name}.json")))
 }
 
+/// 计算式 socket 路径：holder bind 时的缺省路径（holder 与 daemon 同二进制时二者一致）。
 pub fn session_sock_path(name: &str) -> Result<PathBuf, String> {
     Ok(sessions_runtime_dir()?.join(session_sock_file(name)))
 }
 
-#[cfg(test)]
-mod sock_tests {
-    use super::*;
+/// socket 路径的权威读取（A12）：holder bind 后把实际路径写进状态文件（HolderStatus.sock），
+/// daemon 侧一律从这里读。状态文件缺失 / 旧格式（无 sock 字段）→ 退回计算式路径。
+pub fn session_sock_path_from_status(name: &str) -> Result<PathBuf, String> {
+    let text = session_status_path(name)
+        .and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string()))
+        .ok();
+    sock_path_from_status_text(text.as_deref(), name)
+}
 
-    #[test]
-    fn sock_file_is_short_stable_and_name_dependent() {
-        let a = session_sock_file("kp-pioneeringpark-official-frontend-abcdef1234567890");
-        let b = session_sock_file("kp-pioneeringpark-official-frontend-abcdef1234567890");
-        let c = session_sock_file("kp-short-x-abcdef1234567890");
-        assert_eq!(a, b, "同名必须同路径");
-        assert_ne!(a, c, "异名必须异路径");
-        assert!(a.len() <= 20, "socket 文件名应短（{}）", a.len());
-        assert!(a.starts_with("s-") && a.ends_with(".sock"));
-    }
-
-    #[test]
-    fn long_project_socket_path_stays_under_limit() {
-        // 复现用户场景：长项目名的会话，socket 全路径必须低于 macOS SUN_LEN 上限
-        let name = "kp-pioneeringpark-official-frontend-abcdef1234567890";
-        let dir = sessions_runtime_dir().unwrap();
-        let path = dir.join(session_sock_file(name));
-        assert!(
-            path.to_string_lossy().len() < 100,
-            "socket 路径过长: {}",
-            path.display()
-        );
-    }
+/// 纯函数便于测试：从状态文件文本解析权威 socket 路径，无法解析时回退计算式。
+fn sock_path_from_status_text(text: Option<&str>, name: &str) -> Result<PathBuf, String> {
+    let fallback = session_sock_path(name)?;
+    let recorded = text
+        .and_then(|t| serde_json::from_str::<HolderStatus>(t).ok())
+        .map(|st| st.sock)
+        .filter(|s| !s.is_empty());
+    Ok(recorded.map(PathBuf::from).unwrap_or(fallback))
 }
 
 pub struct PtyEngine;
@@ -182,7 +178,10 @@ impl Engine for PtyEngine {
 
     fn kill_session(&self, name: &str) -> Result<(), String> {
         let status = session_status_path(name).map_err(|e| e.to_string())?;
-        let sock = session_sock_path(name).map_err(|e| e.to_string())?;
+        // socket 路径以 holder 状态文件的记录为权威（A12）；
+        // 计算式路径一并清理，覆盖版本错位过渡期的双路径残留
+        let sock = session_sock_path_from_status(name).map_err(|e| e.to_string())?;
+        let computed = session_sock_path(name).ok();
         let text = std::fs::read_to_string(&status).ok();
         let st: Option<HolderStatus> = text.and_then(|t| serde_json::from_str(&t).ok());
         if let Some(st) = &st {
@@ -212,9 +211,14 @@ impl Engine for PtyEngine {
                 }
             }
         }
-        // 已退出 / holder 已死 / 超时兜底：清残留文件
+        // 已退出 / holder 已死 / 超时兜底：清残留文件（记录式 + 计算式双路径兜底）
         let _ = std::fs::remove_file(&status);
         let _ = std::fs::remove_file(&sock);
+        if let Some(c) = computed {
+            if c != sock {
+                let _ = std::fs::remove_file(c);
+            }
+        }
         Ok(())
     }
 
@@ -248,7 +252,9 @@ impl Engine for PtyEngine {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "kp".into())];
         v.push("_attach".into());
-        if let Ok(sock) = session_sock_path(name) {
+        // 路径以 holder 状态文件记录为权威（A12）：daemon 版本落后/超前时
+        // 也不会把客户端指到旧算法算出的失效路径上
+        if let Ok(sock) = session_sock_path_from_status(name) {
             v.push("--socket".into());
             v.push(sock.to_string_lossy().to_string());
         }
@@ -271,4 +277,62 @@ impl EngineKind {
 
 fn holder_alive(st: &HolderStatus) -> bool {
     unsafe { libc::kill(st.holder_pid, 0) == 0 }
+}
+
+#[cfg(test)]
+mod sock_tests {
+    use super::*;
+
+    #[test]
+    fn sock_file_is_short_stable_and_name_dependent() {
+        let a = session_sock_file("kp-pioneeringpark-official-frontend-abcdef1234567890");
+        let b = session_sock_file("kp-pioneeringpark-official-frontend-abcdef1234567890");
+        let c = session_sock_file("kp-short-x-abcdef1234567890");
+        assert_eq!(a, b, "同名必须同路径");
+        assert_ne!(a, c, "异名必须异路径");
+        assert!(a.len() <= 20, "socket 文件名应短（{}）", a.len());
+        assert!(a.starts_with("s-") && a.ends_with(".sock"));
+    }
+
+    #[test]
+    fn long_project_socket_path_stays_under_limit() {
+        // 复现用户场景：长项目名的会话，socket 全路径必须低于 macOS SUN_LEN 上限
+        let name = "kp-pioneeringpark-official-frontend-abcdef1234567890";
+        let dir = sessions_runtime_dir().unwrap();
+        let path = dir.join(session_sock_file(name));
+        assert!(
+            path.to_string_lossy().len() < 100,
+            "socket 路径过长: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn sock_path_prefers_status_recorded_over_computed() {
+        // A12：权威在 holder。状态文件记录了实际 bind 路径 → 读记录，不自行计算
+        // （daemon 与 holder 版本错位时二者算法可能不同——v0.3.2 失联事故的根治点）
+        let recorded = "/tmp/kp-test-other/s-abcdef123456.sock";
+        let text = format!(
+            r#"{{"name":"x","pid":1,"pgid":1,"holder_pid":1,"started_at_ms":0,"status":"running","clients":0,"exit_code":null,"sock":"{recorded}"}}"#
+        );
+        assert_eq!(
+            sock_path_from_status_text(Some(&text), "x").unwrap(),
+            PathBuf::from(recorded)
+        );
+        // 旧格式（无 sock 字段）→ 计算式回退
+        let legacy = r#"{"name":"x","pid":1,"pgid":1,"holder_pid":1,"started_at_ms":0,"status":"running","clients":0,"exit_code":null}"#;
+        assert_eq!(
+            sock_path_from_status_text(Some(legacy), "x").unwrap(),
+            session_sock_path("x").unwrap()
+        );
+        // 状态文件缺失 / 坏 JSON → 计算式回退
+        assert_eq!(
+            sock_path_from_status_text(None, "x").unwrap(),
+            session_sock_path("x").unwrap()
+        );
+        assert_eq!(
+            sock_path_from_status_text(Some("not json"), "x").unwrap(),
+            session_sock_path("x").unwrap()
+        );
+    }
 }

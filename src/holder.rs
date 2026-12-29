@@ -141,6 +141,8 @@ pub fn run(spec_path: &Path) -> i32 {
         status: "running".into(),
         clients: 0,
         exit_code: None,
+        // A12：实际 bind 的路径写进状态文件——daemon 侧 attach/kill 一律以此为准
+        sock: sock_path.to_string_lossy().to_string(),
     };
     write_status(&status_path, &status);
 

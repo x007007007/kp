@@ -66,13 +66,19 @@ fn connect_daemon() -> Result<UnixStream, RpcError> {
     ))
 }
 
-/// 首次调用孵化 daemon（ssh-agent 模式，FR7）：detached + 输出重定向到 daemon.log。
-/// 注意：kpm 触发孵化时 current_exe 是 kpm，daemon 只能从 kp 二进制孵化。
-fn incubate() -> Result<(), String> {
-    let mut exe = std::env::current_exe().map_err(|e| e.to_string())?;
+/// 当前二进制对应的 kp 可执行路径：daemon 只能从 kp 孵化（kpm 触发孵化时改写 exe 名）。
+fn kp_exe() -> Option<PathBuf> {
+    let mut exe = std::env::current_exe().ok()?;
     if exe.file_name().map(|n| n == "kpm").unwrap_or(false) {
         exe.set_file_name("kp");
     }
+    Some(exe)
+}
+
+/// 首次调用孵化 daemon（ssh-agent 模式，FR7）：detached + 输出重定向到 daemon.log。
+/// 注意：kpm 触发孵化时 current_exe 是 kpm，daemon 只能从 kp 二进制孵化。
+fn incubate() -> Result<(), String> {
+    let exe = kp_exe().ok_or_else(|| "current_exe failed".to_string())?;
     if !exe.is_file() {
         return Err(t!("err.kp_binary_missing", path = exe.display()).to_string());
     }
@@ -98,6 +104,10 @@ fn incubate() -> Result<(), String> {
 }
 
 fn rpc(req: Request) -> Result<Response, RpcError> {
+    // 陈旧 daemon 自愈（每进程一次）：daemon 是孵化后常驻的旧进程，二进制升级后
+    // 其内存代码与磁盘不一致——历史上出过 daemon 旧路径算法 vs holder 新路径算法
+    // 的 attach 失联（socket 文件名改版未 bump 协议，版本保险丝未触发）。
+    ensure_daemon_fresh();
     // 版本不匹配（二进制刚升级、daemon 还是旧版）→ 自动重启 daemon 后重试一次。
     // 会话由 tmux 承载不受影响，新 daemon 启动时 reconcile 接管（架构 §4.5）。
     match rpc_once(req.clone()) {
@@ -109,12 +119,106 @@ fn rpc(req: Request) -> Result<Response, RpcError> {
     }
 }
 
+/// daemon 陈旧检测：握手成功后问 DaemonInfo，daemon 自述与当前二进制不符
+/// （exe / 版本 / 二进制 mtime 晚于 daemon 启动）→ 走 force_daemon_restart。
+/// daemon 根本不认识 DaemonInfo（v0.3.0 之前，连接被直接断开）同样判陈旧。
+/// daemon 不在时不检测——连接失败交给常规孵化路径。
+fn ensure_daemon_fresh() {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        let Ok(sock) = paths::socket_path() else {
+            return;
+        };
+        let Ok(mut s) = UnixStream::connect(&sock) else {
+            return;
+        };
+        if send_frame(
+            &mut s,
+            &Request::Hello {
+                version: PROTO_VERSION,
+            },
+        )
+        .is_err()
+        {
+            return;
+        }
+        // 版本不匹配由 rpc() 的 code=4 重启路径处理，此处只管同版本的陈旧形态
+        if !matches!(
+            recv_frame::<Response>(&mut s),
+            Ok(Response::Hello { version }) if version == PROTO_VERSION
+        ) {
+            return;
+        }
+        let stale = match send_frame(&mut s, &Request::DaemonInfo)
+            .and_then(|_| recv_frame::<Response>(&mut s))
+        {
+            Ok(Response::DaemonInfo {
+                exe,
+                version,
+                started_at_ms,
+                ..
+            }) => {
+                let cur = kp_exe();
+                let mtime_ms = cur
+                    .as_ref()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .and_then(|m| {
+                        m.modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    })
+                    .map(|d| d.as_millis() as u64);
+                daemon_is_stale(
+                    &exe,
+                    &version,
+                    started_at_ms,
+                    cur.as_deref().unwrap_or(Path::new("")),
+                    mtime_ms,
+                    env!("CARGO_PKG_VERSION"),
+                )
+            }
+            // 旧版 daemon 解析不了 DaemonInfo：直接断连（EOF/坏帧）→ 陈旧
+            _ => true,
+        };
+        if stale {
+            force_daemon_restart();
+        }
+    });
+}
+
+/// 纯函数（便于单测）：daemon 自述 vs 当前二进制 → 是否陈旧（内存代码 ≠ 磁盘二进制）。
+/// 三个信号任一命中即判陈旧：exe 路径不同（多安装混用 / 二进制已被删）、
+/// 版本不同、二进制 mtime 晚于 daemon 启动（同路径升级后 daemon 未重启）。
+/// mtime 未知时不判陈旧——宁可漏杀不可误杀。
+fn daemon_is_stale(
+    daemon_exe: &str,
+    daemon_version: &str,
+    daemon_started_ms: u64,
+    cur_exe: &Path,
+    cur_mtime_ms: Option<u64>,
+    cur_version: &str,
+) -> bool {
+    if Path::new(daemon_exe) != cur_exe {
+        return true;
+    }
+    if daemon_version != cur_version {
+        return true;
+    }
+    matches!(cur_mtime_ms, Some(m) if m > daemon_started_ms)
+}
+
 /// 杀掉旧版 daemon 并重新孵化（同机同二进制路径，版本错配只在升级后出现）。
+/// 先按当前 kp 路径精确匹配（常规升级场景），再按 "kp --daemon" 兜底清扫——
+/// 多安装混用时残留 daemon 的 exe 路径可能已不同（如删掉的 brew 装机），
+/// 不杀净会与新 daemon 争抢 sessions.json 持久化。
 fn force_daemon_restart() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new("pkill")
-            .args(["-f", &format!("{} --daemon", exe.display())])
-            .status();
+    let mut pats = Vec::new();
+    if let Some(exe) = kp_exe() {
+        pats.push(format!("{} --daemon", exe.display()));
+    }
+    pats.push("kp --daemon".to_string());
+    for pat in pats {
+        let _ = Command::new("pkill").args(["-f", &pat]).status();
     }
     if let Ok(p) = paths::socket_path() {
         let _ = std::fs::remove_file(p);
@@ -386,9 +490,10 @@ fn attach_session(name: &str, attach_args: &[String]) -> i32 {
             Ok(s) => s,
             Err(e) => return die(1, t!("err.tmux_attach", e = e).as_ref()),
         };
+        let attach_ok = attach_status.success();
         // detach 快速判定：_attach 正常退出（Ctrl-b d 以 0 退出）且会话仍 running 同纪元
         // → 立即反馈脱离。不能先等 WaitExit（长轮询挂起 3s，detach 后画面冻结无响应）。
-        if attach_status.success() {
+        if attach_ok {
             if let Ok(Response::Detail(Some(i))) = rpc(Request::Status {
                 name: name.to_string(),
             }) {
@@ -421,8 +526,20 @@ fn attach_session(name: &str, attach_args: &[String]) -> i32 {
                         base_started = i.started_at_ms;
                         break;
                     }
-                    eprintln!("{}", t!("msg.detached", name = name, name = name));
-                    return 0;
+                    if attach_ok {
+                        eprintln!("{}", t!("msg.detached", name = name, name = name));
+                        return 0;
+                    }
+                    // _attach 失败且会话无变化：如实报错并返回其退出码，
+                    // 不得伪装成 detach（用户会误以为已脱离，实际从未接入）
+                    return die(
+                        attach_status.code().unwrap_or(1),
+                        &t!(
+                            "msg.attach_failed",
+                            code = attach_status.code().unwrap_or(1),
+                            name = name
+                        ),
+                    );
                 }
                 Ok(Response::Detail(Some(i))) if i.status == "exited" && i.reason != "restart" => {
                     session_ended = true;
@@ -441,14 +558,25 @@ fn attach_session(name: &str, attach_args: &[String]) -> i32 {
                 return print_exit_summary(name, &ei);
             }
             eprintln!("{}", t!("msg.session_ended"));
-            return if attach_status.success() {
+            return if attach_ok {
                 0
             } else {
                 attach_status.code().unwrap_or(1)
             };
         }
-        eprintln!("{}", t!("msg.detached", name = name, name = name));
-        return 0;
+        if attach_ok {
+            eprintln!("{}", t!("msg.detached", name = name, name = name));
+            return 0;
+        }
+        // 长时间无状态变化且接入失败：同上如实报错
+        return die(
+            attach_status.code().unwrap_or(1),
+            &t!(
+                "msg.attach_failed",
+                code = attach_status.code().unwrap_or(1),
+                name = name
+            ),
+        );
     }
 }
 
@@ -1058,5 +1186,55 @@ mod outcome_tests {
         assert!(kp_cli_internal("_report"));
         assert!(!kp_cli_internal("ls"));
         assert!(!kp_cli_internal("sleep"));
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    const EXE: &str = "/Users/x/.cargo/bin/kp";
+    const V: &str = "0.3.2";
+
+    fn fresh(mtime: Option<u64>) -> bool {
+        !daemon_is_stale(EXE, V, 1000, Path::new(EXE), mtime, V)
+    }
+
+    #[test]
+    fn stale_when_exe_differs() {
+        // 多安装混用 / 二进制已被删（如卸载后的 brew 残留 daemon）
+        assert!(daemon_is_stale(
+            "/opt/homebrew/bin/kp",
+            V,
+            1000,
+            Path::new(EXE),
+            Some(500),
+            V
+        ));
+    }
+
+    #[test]
+    fn stale_when_version_differs() {
+        assert!(daemon_is_stale(
+            EXE,
+            "0.3.1",
+            1000,
+            Path::new(EXE),
+            Some(500),
+            V
+        ));
+    }
+
+    #[test]
+    fn stale_when_binary_newer_than_daemon_start() {
+        // 同路径升级：二进制替换（mtime 变新）后 daemon 未重启 → 内存是旧代码
+        assert!(!fresh(Some(2000)));
+    }
+
+    #[test]
+    fn fresh_when_same_binary_older_mtime_or_unknown() {
+        assert!(fresh(Some(500)));
+        // mtime 未知：宁可漏判不误杀
+        assert!(fresh(None));
     }
 }

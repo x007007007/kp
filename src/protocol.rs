@@ -6,7 +6,12 @@ use std::path::PathBuf;
 
 use crate::engine::{default_engine_tmux, EngineKind};
 
-pub const PROTO_VERSION: u32 = 3;
+/// RPC 协议版本。版本纪律：任何跨进程契约变更都必须 bump——Request/Response 枚举、
+/// 既有字段语义、以及 daemon↔holder 的派生契约（holder 状态文件 schema、attach socket
+/// 路径算法）。不匹配时客户端自动重启 daemon 后重试（rpc 的 code=4 路径）；
+/// 更早的 daemon（不认识 DaemonInfo 探测）由客户端陈旧检测兜底（client::ensure_daemon_fresh）。
+/// 历史：v3 = native 引擎（v0.2）；v4 = HolderStatus 增加权威 sock 路径字段（A12）。
+pub const PROTO_VERSION: u32 = 4;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 /// 重复策略（FR3）。

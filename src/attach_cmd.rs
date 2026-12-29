@@ -12,7 +12,12 @@ use std::os::unix::net::UnixStream;
 
 pub fn run(sock: &std::path::Path, readonly: bool) -> i32 {
     let Ok(mut stream) = UnixStream::connect(sock) else {
-        eprintln!("kp: {}", t!("err.cannot_connect_session"));
+        // 带上实际路径并指向 doctor：连接失败的最常见根因是 daemon 陈旧/路径算法错位，
+        // 只说 "holder not running?" 会把排障引向错误方向
+        eprintln!(
+            "kp: {}",
+            t!("err.cannot_connect_session", sock = sock.display())
+        );
         return 1;
     };
     // stream 保持阻塞模式：读侧由 poll 控速，写侧数据量小由 holder 快速消费
@@ -304,7 +309,7 @@ mod tests {
         // 前缀与其后按键分属两次 read：模式跨 read 保持
         let (out1, detach, p) = f(false, &[0x02]);
         assert!(out1.is_empty() && !detach && p);
-        let (out2, detach, p) = f(p, &[b'd']);
+        let (out2, detach, p) = f(p, b"d");
         assert!(out2.is_empty() && detach && !p);
     }
 
