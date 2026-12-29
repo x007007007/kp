@@ -85,6 +85,7 @@ $ kpm doctor                # diagnostics: binary versions, daemon identity, ses
 - **`kpm doctor`**: one-stop checkup — local kp/kpm versions and modification times, daemon version/pid/exe (catches "my change didn't take effect"), session overview, tail of daemon.log.
 - **daemon.log** (`~/.local/state/kp/daemon.log`, path follows `$XDG_STATE_HOME`): a timeline of all daemon/holder lifecycle events — create/finalize/kill/cleanup/reconcile, exit-code report success, attach authorization sequence. Please attach `kpm doctor` output when filing an issue.
 - **`KP_ATTACH_TRACE=1`**: per-frame tracing of the native attach relay (for debugging keyboard forwarding / exit codes).
+- **Stale-daemon self-healing**: the daemon is a long-lived process incubated once. If it predates a binary upgrade, the next kp/kpm command detects it (three signals from the daemon's self-report: exe / version / binary mtime) and restarts it automatically — sessions are unaffected (held by holders/tmux) and the new daemon takes over via reconcile.
 
 ### Language / Language
 

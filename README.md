@@ -85,6 +85,7 @@ $ kpm doctor                # 排障：二进制版本、daemon 身份、会话�
 - **`kpm doctor`**：一站式体检——本机 kp/kpm 版本与改动时间、daemon 的版本/pid/exe（排查"改了代码没生效"）、会话概览、daemon.log 尾部。
 - **daemon.log**（`~/.local/state/kp/daemon.log`，路径随 `$XDG_STATE_HOME`）：daemon 与 holder 的全生命周期事件时间线——create/finalize/kill/cleanup/reconcile、退出码上报成功与否、attach 授权序列。报 issue 时请附上 `kpm doctor` 的输出。
 - **`KP_ATTACH_TRACE=1`**：native 引擎 attach 中继的逐帧跟踪（调试键盘转发/退出码时用）。
+- **daemon 陈旧自愈**：daemon 是孵化后常驻的进程，二进制升级后旧 daemon 若仍在运行，下一条 kp/kpm 命令会自动检测（daemon 自述的 exe / 版本 / 二进制 mtime 三信号）并重启 daemon——会话由 holder/tmux 承载不受影响，新 daemon reconcile 接管。
 
 ### 语言 / Language
 

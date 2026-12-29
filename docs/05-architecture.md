@@ -359,6 +359,8 @@ tmux < 3.2 时 `pane_dead_status` 不可用 → 退化路径：`_report` 由 hoo
 
 帧格式：`4 字节大端长度 + JSON payload`；连接建立即 `Hello{proto_version}` 双向握手，不匹配则报错指明双方版本。
 
+**版本纪律**：任何跨进程契约变更都必须 bump `PROTO_VERSION`——Request/Response 枚举、既有字段语义、以及 daemon↔holder 的派生契约（holder 状态文件 schema、attach socket 路径算法）。不匹配时客户端自动重启 daemon 后重试；更早的 daemon（不认识 DaemonInfo 探测）由客户端陈旧检测兜底：每进程首条命令校验 daemon 自述（exe / 版本 / 二进制 mtime 三信号），不符即强杀重启，会话由 reconcile 无感接管。教训：v0.3.2 改了 socket 文件名算法却未 bump 协议，常驻旧 daemon 以旧算法为客户端计算 attach 路径，而新 holder 以新算法 bind——两端失联。
+
 | 消息 | 方向 | 触发命令 | 语义 | 响应 |
 |---|---|---|---|---|
 | `Spawn(spec)` | C→D | `kp CMD...` | 注册表命中→按策略分流；未命中→create | `AttachInfo` / `Rejected` / `Queued` |
@@ -417,7 +419,7 @@ tmux < 3.2 时 `pane_dead_status` 不可用 → 退化路径：`_report` 由 hoo
 
 ```text
 holder: setsid → openpty → fork（子进程 setsid+TIOCSCTTY+exec 命令）
-        → 监听 runtime/sessions/<name>.sock → poll 主循环
+        → 监听会话 socket（s-<hash>.sock，实际路径写进状态文件）→ poll 主循环
           ├─ PTY master 可读 → 广播给所有 attach 客户端 + tee 落盘（自带 log_max_mb）
           ├─ writer 客户端 F_INPUT → 写 master；F_RESIZE → ioctl + SIGWINCH
           ├─ 新连接 Attach{readonly} → 多读单写在 holder 侧强制（写锁断连即释放）
@@ -440,6 +442,10 @@ attach 与退出的竞态常使瞬时失败输出（如 dev server 起动即报�
 `@kp_*` 元数据、remain-on-exit **全部消失**——holder 从头掌控 PTY 生命周期。
 会话的权威实况 = holder 状态文件（runtime/sessions/<name>.json），
 daemon reconcile 以其 + tmux `list-sessions` 双源对账（按会话分派引擎）。
+socket 路径同样以状态文件为权威（A12）：holder bind 后把实际路径写进
+HolderStatus.sock，daemon 的 attach_args / kill_session 从状态文件读取而不自行推导——
+daemon 与 holder 版本错位时也不会各算各的（v0.3.2 曾因 socket 文件名改版未 bump
+协议导致 daemon 旧算法 vs holder 新算法失联，此为根治）。
 
 已知局限：全屏 TUI 程序（vim/htop）在多客户端接入时无差异重绘，可能花屏
 （重度 TUI 用户切回 `engine = "tmux"`）；子进程 setsid 脱离组则不受整组杀灭（两类引擎同）。
@@ -459,3 +465,4 @@ daemon reconcile 以其 + tmux `list-sessions` 双源对账（按会话分派引
 | A9 | native 引擎每会话一个 holder 进程（非 daemon 直管 PTY） | holder 独立于 daemon 存活（D6）；崩溃域隔离到单会话；协议极简 |
 | A10 | 多读单写在 holder 侧强制 + 写锁断连即释放 | tmux 引擎"先到先得不转移"的升级；以 accept 顺序为权威 |
 | A11 | 引擎按会话记录并分派（spec.engine），daemon 双引擎并存 | 老会话平滑共存；reconcile 双源对账 |
+| A12 | holder 状态文件是 socket 路径的唯一权威，daemon 不自行推导 | daemon 常驻而 holder 随升级换代，路径算法演化时以 holder 实况为准——attach 永不失联；配套：契约变更必 bump PROTO_VERSION，客户端三信号陈旧检测兜底 |
